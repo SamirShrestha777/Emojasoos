@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.softwarica.emojasoos.model.Category
 import com.softwarica.emojasoos.model.GameState
+import com.softwarica.emojasoos.model.PuzzleStatus
 import com.softwarica.emojasoos.repository.HardcodedPuzzleRepository
 import com.softwarica.emojasoos.repository.PuzzleRepository
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,57 +15,124 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 class GameViewModel(
-    private val repository: PuzzleRepository
+    private val repository: PuzzleRepository,
+    private val initialCategory: Category? = null
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(GameState())
+    private val _uiState = MutableStateFlow(GameState(category = initialCategory))
     val uiState: StateFlow<GameState> = _uiState.asStateFlow()
 
     init {
-        loadPuzzles()
+        // Loading here instead of from a Composable effect preserves state across rotation.
+        loadPuzzles(initialCategory)
     }
 
-    fun loadPuzzles(category: Category? = null) {
+    fun loadPuzzles(category: Category? = initialCategory) {
         viewModelScope.launch {
             val puzzles = repository.getPuzzles(category)
             _uiState.value = GameState(
-                puzzles = puzzles,
-                currentIndex = 0,
-                guessInput = "",
-                triesRemaining = GameState.MAX_TRIES
+                category = category,
+                puzzles = puzzles
             )
         }
     }
 
     fun onGuessChanged(input: String) {
         _uiState.update { state ->
-            state.copy(guessInput = input)
+            if (!state.isPuzzleActive) {
+                return@update state
+            }
+            state.copy(
+                guessInput = input,
+                showEmptyGuessError = false
+            )
+        }
+    }
+
+    fun submitGuess() {
+        _uiState.update { state ->
+            val puzzle = state.currentPuzzle ?: return@update state
+            if (!state.isPuzzleActive) {
+                return@update state
+            }
+
+            val normalizedGuess = normalizeAnswer(state.guessInput)
+            if (normalizedGuess.isEmpty()) {
+                return@update state.copy(showEmptyGuessError = true)
+            }
+
+            val normalizedAnswer = normalizeAnswer(puzzle.answer)
+            if (normalizedGuess.equals(normalizedAnswer, ignoreCase = true)) {
+                val pointsEarned = state.triesRemaining * GameState.POINTS_PER_TRY_STEP
+                return@update state.copy(
+                    puzzleStatus = PuzzleStatus.SOLVED,
+                    score = state.score + pointsEarned,
+                    solvedCount = state.solvedCount + 1,
+                    lastPointsEarned = pointsEarned,
+                    showEmptyGuessError = false
+                )
+            }
+
+            val remainingTries = state.triesRemaining - 1
+            if (remainingTries <= 0) {
+                return@update state.copy(
+                    triesRemaining = 0,
+                    puzzleStatus = PuzzleStatus.FAILED,
+                    lastPointsEarned = 0,
+                    showEmptyGuessError = false
+                )
+            }
+
+            // Cap hint count so puzzles with fewer than 3 hints cannot overflow.
+            val nextHintCount = (state.revealedHintCount + 1).coerceAtMost(puzzle.hints.size)
+            state.copy(
+                triesRemaining = remainingTries,
+                revealedHintCount = nextHintCount,
+                guessInput = "",
+                showEmptyGuessError = false
+            )
         }
     }
 
     fun nextPuzzle() {
         _uiState.update { state ->
-            // Guard against advancing past the final puzzle or on an empty list.
-            if (!state.hasNextPuzzle) {
+            if (state.puzzles.isEmpty() || state.puzzleStatus == PuzzleStatus.PLAYING) {
                 return@update state
             }
+
+            if (!state.hasNextPuzzle) {
+                return@update state.copy(isRoundFinished = true)
+            }
+
             state.copy(
                 currentIndex = state.currentIndex + 1,
                 guessInput = "",
-                triesRemaining = GameState.MAX_TRIES
+                triesRemaining = GameState.MAX_TRIES,
+                revealedHintCount = GameState.INITIAL_HINT_COUNT,
+                puzzleStatus = PuzzleStatus.PLAYING,
+                lastPointsEarned = 0,
+                showEmptyGuessError = false
             )
         }
     }
 
     companion object {
-        // Explicit factory avoids pulling in a DI framework in Sprint 1.
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        // Collapses repeated spaces and trims edges before comparing guesses.
+        internal fun normalizeAnswer(value: String): String {
+            return value.trim().replace(WHITESPACE_REGEX, " ")
+        }
+
+        // Explicit factory keeps ViewModel creation simple without a DI framework.
         fun provideFactory(
+            category: Category?,
             repository: PuzzleRepository = HardcodedPuzzleRepository()
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 if (modelClass.isAssignableFrom(GameViewModel::class.java)) {
-                    return GameViewModel(repository) as T
+                    return GameViewModel(repository, category) as T
                 }
                 throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
             }
