@@ -3,6 +3,7 @@ package com.softwarica.emojasoos
 import com.softwarica.emojasoos.model.Category
 import com.softwarica.emojasoos.model.GameState
 import com.softwarica.emojasoos.model.Puzzle
+import com.softwarica.emojasoos.model.PuzzleLoadResult
 import com.softwarica.emojasoos.model.PuzzleStatus
 import com.softwarica.emojasoos.repository.PuzzleRepository
 import com.softwarica.emojasoos.viewmodel.GameViewModel
@@ -42,10 +43,15 @@ class GameViewModelTest {
     )
 
     private class FakePuzzleRepository(
-        private val puzzles: List<Puzzle>
+        private val result: PuzzleLoadResult
     ) : PuzzleRepository {
-        override suspend fun getPuzzles(category: Category?): List<Puzzle> {
-            return if (category == null) puzzles else puzzles.filter { it.category == category }
+        var loadCalls = 0
+
+        override suspend fun getPuzzles(category: Category?): List<Puzzle> = result.puzzles
+
+        override suspend fun loadPuzzles(category: Category?): PuzzleLoadResult {
+            loadCalls++
+            return result
         }
     }
 
@@ -59,17 +65,29 @@ class GameViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun createViewModel(puzzles: List<Puzzle> = samplePuzzles): GameViewModel {
-        val viewModel = GameViewModel(FakePuzzleRepository(puzzles), Category.MOVIES)
+    private fun createViewModel(
+        puzzles: List<Puzzle> = samplePuzzles,
+        usedFallback: Boolean = false,
+        errorMessage: String? = null
+    ): Pair<GameViewModel, FakePuzzleRepository> {
+        val repo = FakePuzzleRepository(
+            PuzzleLoadResult(
+                puzzles = puzzles,
+                usedFallback = usedFallback,
+                errorMessage = errorMessage
+            )
+        )
+        val viewModel = GameViewModel(repo, Category.MOVIES)
         testDispatcher.scheduler.advanceUntilIdle()
-        return viewModel
+        return viewModel to repo
     }
 
     @Test
     fun initialState_showsFirstHintAndThreeTries() = runTest {
-        val vm = createViewModel()
+        val (vm, _) = createViewModel()
         val state = vm.uiState.value
 
+        assertFalse(state.isLoading)
         assertEquals(GameState.MAX_TRIES, state.triesRemaining)
         assertEquals(listOf("Hint 1"), state.revealedHints)
         assertEquals(PuzzleStatus.PLAYING, state.puzzleStatus)
@@ -77,8 +95,31 @@ class GameViewModelTest {
     }
 
     @Test
+    fun loadingState_isTrueBeforeRepositoryCompletes() = runTest {
+        val repo = FakePuzzleRepository(PuzzleLoadResult(samplePuzzles))
+        val vm = GameViewModel(repo, Category.MOVIES)
+
+        assertTrue(vm.uiState.value.isLoading)
+
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertFalse(vm.uiState.value.isLoading)
+        assertEquals(2, vm.uiState.value.totalPuzzles)
+    }
+
+    @Test
+    fun fallbackResult_exposesErrorStateAndFlag() = runTest {
+        val (vm, _) = createViewModel(
+            usedFallback = true,
+            errorMessage = "Offline fallback active."
+        )
+
+        assertTrue(vm.uiState.value.usedFallback)
+        assertEquals("Offline fallback active.", vm.uiState.value.errorMessage)
+    }
+
+    @Test
     fun guessCheck_ignoresCaseAndExtraSpaces() = runTest {
-        val vm = createViewModel()
+        val (vm, _) = createViewModel()
 
         vm.onGuessChanged("   tHe   lIoN   KING  ")
         vm.submitGuess()
@@ -88,11 +129,15 @@ class GameViewModelTest {
         assertEquals(30, state.score)
         assertEquals(1, state.solvedCount)
         assertEquals(30, state.lastPointsEarned)
+        assertEquals(1, state.puzzleResults.size)
+        assertEquals("The Lion King", state.puzzleResults.first().answer)
+        assertEquals(30, state.puzzleResults.first().pointsEarned)
+        assertTrue(state.puzzleResults.first().solved)
     }
 
     @Test
     fun emptyOrBlankGuess_doesNotUseTryOrRevealHint() = runTest {
-        val vm = createViewModel()
+        val (vm, _) = createViewModel()
 
         vm.onGuessChanged("")
         vm.submitGuess()
@@ -112,7 +157,7 @@ class GameViewModelTest {
 
     @Test
     fun wrongGuesses_revealHintsThenFailWithZeroPoints() = runTest {
-        val vm = createViewModel()
+        val (vm, _) = createViewModel()
 
         vm.onGuessChanged("Wrong 1")
         vm.submitGuess()
@@ -134,11 +179,14 @@ class GameViewModelTest {
         assertEquals(0, vm.uiState.value.score)
         assertEquals(0, vm.uiState.value.solvedCount)
         assertEquals("The Lion King", vm.uiState.value.currentPuzzle?.answer)
+        assertEquals(1, vm.uiState.value.puzzleResults.size)
+        assertFalse(vm.uiState.value.puzzleResults.first().solved)
+        assertEquals(0, vm.uiState.value.puzzleResults.first().pointsEarned)
     }
 
     @Test
     fun scoring_awardsPointsBasedOnTryNumber() = runTest {
-        val secondTryVm = createViewModel()
+        val (secondTryVm, _) = createViewModel()
         secondTryVm.onGuessChanged("wrong")
         secondTryVm.submitGuess()
         secondTryVm.onGuessChanged("the lion king")
@@ -146,7 +194,7 @@ class GameViewModelTest {
         assertEquals(20, secondTryVm.uiState.value.score)
         assertEquals(20, secondTryVm.uiState.value.lastPointsEarned)
 
-        val thirdTryVm = createViewModel()
+        val (thirdTryVm, _) = createViewModel()
         thirdTryVm.onGuessChanged("wrong 1")
         thirdTryVm.submitGuess()
         thirdTryVm.onGuessChanged("wrong 2")
@@ -159,7 +207,7 @@ class GameViewModelTest {
 
     @Test
     fun submitAfterSolvedOrFailed_isIgnored() = runTest {
-        val vm = createViewModel()
+        val (vm, _) = createViewModel()
 
         vm.onGuessChanged("The Lion King")
         vm.submitGuess()
@@ -168,11 +216,12 @@ class GameViewModelTest {
 
         assertEquals(30, vm.uiState.value.score)
         assertEquals(1, vm.uiState.value.solvedCount)
+        assertEquals(1, vm.uiState.value.puzzleResults.size)
     }
 
     @Test
     fun nextPuzzle_resetsStateCapsShortHintsAndFinishesRound() = runTest {
-        val vm = createViewModel()
+        val (vm, _) = createViewModel()
 
         vm.onGuessChanged("The Lion King")
         vm.submitGuess()
@@ -193,14 +242,50 @@ class GameViewModelTest {
         vm.submitGuess()
         assertEquals(50, vm.uiState.value.score)
         assertEquals(2, vm.uiState.value.solvedCount)
+        assertEquals(2, vm.uiState.value.puzzleResults.size)
 
         vm.nextPuzzle()
         assertTrue(vm.uiState.value.isRoundFinished)
     }
 
     @Test
+    fun retryInProgress_requiresConfirmationBeforeResettingRound() = runTest {
+        val (vm, repo) = createViewModel(usedFallback = true, errorMessage = "Offline.")
+
+        // No progress yet -> retries immediately without asking.
+        vm.onRetryClicked()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertFalse(vm.uiState.value.showRetryConfirmDialog)
+        assertEquals(2, repo.loadCalls)
+
+        // Progress made -> shows dialog and preserves round until confirmed.
+        vm.onGuessChanged("The Lion King")
+        vm.submitGuess()
+        vm.onRetryClicked()
+        assertTrue(vm.uiState.value.showRetryConfirmDialog)
+        assertEquals(30, vm.uiState.value.score)
+        assertEquals(2, repo.loadCalls)
+
+        // Cancel keeps the round intact.
+        vm.dismissRetryDialog()
+        assertFalse(vm.uiState.value.showRetryConfirmDialog)
+        assertEquals(30, vm.uiState.value.score)
+        assertEquals(PuzzleStatus.SOLVED, vm.uiState.value.puzzleStatus)
+        assertEquals(2, repo.loadCalls)
+
+        // Confirm reloads from repository and resets round.
+        vm.onRetryClicked()
+        vm.confirmRetry()
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertFalse(vm.uiState.value.showRetryConfirmDialog)
+        assertEquals(3, repo.loadCalls)
+        assertEquals(0, vm.uiState.value.score)
+        assertEquals(PuzzleStatus.PLAYING, vm.uiState.value.puzzleStatus)
+    }
+
+    @Test
     fun emptyPuzzleList_doesNotCrash() = runTest {
-        val vm = createViewModel(puzzles = emptyList())
+        val (vm, _) = createViewModel(puzzles = emptyList())
 
         vm.onGuessChanged("Anything")
         vm.submitGuess()

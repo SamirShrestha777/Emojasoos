@@ -9,6 +9,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.softwarica.emojasoos.model.Category
+import com.softwarica.emojasoos.model.PuzzleResult
 import com.softwarica.emojasoos.view.GameScreen
 import com.softwarica.emojasoos.view.HomeScreen
 import com.softwarica.emojasoos.view.ResultScreen
@@ -23,7 +24,8 @@ object Routes {
             "/{${ResultViewModel.ARG_SCORE}}" +
             "/{${ResultViewModel.ARG_MAX_SCORE}}" +
             "/{${ResultViewModel.ARG_SOLVED}}" +
-            "/{${ResultViewModel.ARG_TOTAL}}"
+            "/{${ResultViewModel.ARG_TOTAL}}" +
+            "?${ResultViewModel.ARG_RESULTS}={${ResultViewModel.ARG_RESULTS}}"
 
     fun game(category: Category): String = "game/${category.name}"
 
@@ -32,8 +34,13 @@ object Routes {
         score: Int,
         maxScore: Int,
         solved: Int,
-        total: Int
-    ): String = "result/${category.name}/$score/$maxScore/$solved/$total"
+        total: Int,
+        results: List<PuzzleResult>
+    ): String {
+        val encodedResults = ResultViewModel.encodeResults(results)
+        return "result/${category.name}/$score/$maxScore/$solved/$total" +
+            "?${ResultViewModel.ARG_RESULTS}=$encodedResults"
+    }
 }
 
 @Composable
@@ -66,14 +73,15 @@ fun EmojasoosNavHost(
 
             GameScreen(
                 category = category,
-                onRoundFinished = { finishedCategory, score, maxScore, solved, total ->
+                onRoundFinished = { finishedCategory, score, maxScore, solved, total, results ->
                     navController.navigate(
                         Routes.result(
                             category = finishedCategory,
                             score = score,
                             maxScore = maxScore,
                             solved = solved,
-                            total = total
+                            total = total,
+                            results = results
                         )
                     ) {
                         // Drop the finished game so Back from Result returns to Home.
@@ -91,7 +99,11 @@ fun EmojasoosNavHost(
                 navArgument(ResultViewModel.ARG_SCORE) { type = NavType.IntType },
                 navArgument(ResultViewModel.ARG_MAX_SCORE) { type = NavType.IntType },
                 navArgument(ResultViewModel.ARG_SOLVED) { type = NavType.IntType },
-                navArgument(ResultViewModel.ARG_TOTAL) { type = NavType.IntType }
+                navArgument(ResultViewModel.ARG_TOTAL) { type = NavType.IntType },
+                navArgument(ResultViewModel.ARG_RESULTS) {
+                    type = NavType.StringType
+                    defaultValue = ""
+                }
             )
         ) {
             ResultScreen(

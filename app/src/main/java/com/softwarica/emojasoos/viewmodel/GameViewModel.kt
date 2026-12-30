@@ -5,8 +5,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.softwarica.emojasoos.model.Category
 import com.softwarica.emojasoos.model.GameState
+import com.softwarica.emojasoos.model.PuzzleResult
 import com.softwarica.emojasoos.model.PuzzleStatus
-import com.softwarica.emojasoos.repository.HardcodedPuzzleRepository
+import com.softwarica.emojasoos.repository.FallbackPuzzleRepository
 import com.softwarica.emojasoos.repository.PuzzleRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,7 +20,12 @@ class GameViewModel(
     private val initialCategory: Category? = null
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(GameState(category = initialCategory))
+    private val _uiState = MutableStateFlow(
+        GameState(
+            category = initialCategory,
+            isLoading = true
+        )
+    )
     val uiState: StateFlow<GameState> = _uiState.asStateFlow()
 
     init {
@@ -28,13 +34,45 @@ class GameViewModel(
     }
 
     fun loadPuzzles(category: Category? = initialCategory) {
+        _uiState.value = GameState(
+            category = category,
+            isLoading = true
+        )
         viewModelScope.launch {
-            val puzzles = repository.getPuzzles(category)
+            val result = repository.loadPuzzles(category)
             _uiState.value = GameState(
                 category = category,
-                puzzles = puzzles
+                puzzles = result.puzzles,
+                isLoading = false,
+                errorMessage = result.errorMessage,
+                usedFallback = result.usedFallback
             )
         }
+    }
+
+    fun onRetryClicked() {
+        val current = _uiState.value
+        if (current.isLoading) {
+            return
+        }
+        if (current.isRoundInProgress) {
+            _uiState.update { it.copy(showRetryConfirmDialog = true) }
+        } else {
+            retryAiPuzzles()
+        }
+    }
+
+    fun dismissRetryDialog() {
+        _uiState.update { it.copy(showRetryConfirmDialog = false) }
+    }
+
+    fun confirmRetry() {
+        _uiState.update { it.copy(showRetryConfirmDialog = false) }
+        retryAiPuzzles()
+    }
+
+    fun retryAiPuzzles() {
+        loadPuzzles(initialCategory)
     }
 
     fun onGuessChanged(input: String) {
@@ -64,22 +102,36 @@ class GameViewModel(
             val normalizedAnswer = normalizeAnswer(puzzle.answer)
             if (normalizedGuess.equals(normalizedAnswer, ignoreCase = true)) {
                 val pointsEarned = state.triesRemaining * GameState.POINTS_PER_TRY_STEP
+                val entry = PuzzleResult(
+                    emojis = puzzle.emojis,
+                    answer = puzzle.answer,
+                    pointsEarned = pointsEarned,
+                    solved = true
+                )
                 return@update state.copy(
                     puzzleStatus = PuzzleStatus.SOLVED,
                     score = state.score + pointsEarned,
                     solvedCount = state.solvedCount + 1,
                     lastPointsEarned = pointsEarned,
-                    showEmptyGuessError = false
+                    showEmptyGuessError = false,
+                    puzzleResults = state.puzzleResults + entry
                 )
             }
 
             val remainingTries = state.triesRemaining - 1
             if (remainingTries <= 0) {
+                val entry = PuzzleResult(
+                    emojis = puzzle.emojis,
+                    answer = puzzle.answer,
+                    pointsEarned = 0,
+                    solved = false
+                )
                 return@update state.copy(
                     triesRemaining = 0,
                     puzzleStatus = PuzzleStatus.FAILED,
                     lastPointsEarned = 0,
-                    showEmptyGuessError = false
+                    showEmptyGuessError = false,
+                    puzzleResults = state.puzzleResults + entry
                 )
             }
 
@@ -127,7 +179,7 @@ class GameViewModel(
         // Explicit factory keeps ViewModel creation simple without a DI framework.
         fun provideFactory(
             category: Category?,
-            repository: PuzzleRepository = HardcodedPuzzleRepository()
+            repository: PuzzleRepository = FallbackPuzzleRepository()
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
